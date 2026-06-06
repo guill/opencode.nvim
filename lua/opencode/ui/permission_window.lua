@@ -8,6 +8,32 @@ local M = {}
 M._permission_queue = {}
 M._dialog = nil
 M._processing = false
+-- Ids already replied-to or resolved server-side via same-session cascade.
+-- Prevents re-replying to a deleted permission (PermissionNotFoundError).
+M._resolved_ids = {}
+
+---Mark a permission id as resolved so no further reply is sent for it.
+---@param permission_id string|nil
+function M.mark_resolved(permission_id)
+  if permission_id then
+    M._resolved_ids[permission_id] = true
+  end
+end
+
+---Clear the resolved mark so a failed reply can be retried.
+---@param permission_id string|nil
+function M.unmark_resolved(permission_id)
+  if permission_id then
+    M._resolved_ids[permission_id] = nil
+  end
+end
+
+---Whether a permission id has already been replied to / resolved.
+---@param permission_id string|nil
+---@return boolean
+function M.is_resolved(permission_id)
+  return permission_id ~= nil and M._resolved_ids[permission_id] == true
+end
 
 ---Get the tool identifiers from a permission (nested or root-level).
 ---@param permission OpencodePermission|nil
@@ -80,6 +106,10 @@ end
 ---@param permission OpencodePermission
 function M.add_permission(permission)
   if not permission or not permission.id then
+    return
+  end
+
+  if M.is_resolved(permission.id) then
     return
   end
 
@@ -284,6 +314,9 @@ function M._setup_dialog()
     end
 
     M._processing = true
+    -- Dequeue before the deferred reply: a concurrent permission event must
+    -- not shift the queue and repoint the reply at a different permission.
+    M.remove_permission(permission.id)
     require('opencode.ui.renderer.events').render_permissions_display()
     M._clear_dialog()
 
@@ -298,7 +331,6 @@ function M._setup_dialog()
           api_func(permission)
         end
       end
-      M.remove_permission(permission.id)
       M._processing = false
     end, 50)
   end
@@ -389,6 +421,7 @@ end
 function M.clear_all()
   M._clear_dialog()
   M._permission_queue = {}
+  M._resolved_ids = {}
 end
 
 ---Get all permissions

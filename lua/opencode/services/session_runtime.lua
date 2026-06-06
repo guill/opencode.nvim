@@ -246,8 +246,12 @@ M.cancel = Promise.async(function()
 
     local permissions = state.pending_permissions or {}
     if #permissions > 0 and state.api_client then
+      local permission_window = require('opencode.ui.permission_window')
       for _, permission in ipairs(permissions) do
-        state.api_client:respond_to_permission(permission.sessionID, permission.id, { response = 'reject' })
+        if not permission_window.is_resolved(permission.id) then
+          permission_window.mark_resolved(permission.id)
+          state.api_client:respond_to_permission(permission.sessionID, permission.id, { response = 'reject' })
+        end
       end
     end
 

@@ -27,10 +27,29 @@ function M.actions.respond_to_permission(answer, permission)
     return
   end
 
+  if permission_window.is_resolved(current_permission.id) then
+    return
+  end
+  permission_window.mark_resolved(current_permission.id)
+
   state.api_client
     :respond_to_permission(current_permission.sessionID, current_permission.id, { response = answer })
     :catch(function(err)
+      -- A same-session cascade (always/reject) can resolve sibling permissions
+      -- server-side, so a later reply finds the id already gone. That is an
+      -- expected race, not a user-facing error: drop it from the queue quietly.
+      if type(err) == 'table' and err._tag == 'PermissionNotFoundError' then
+        vim.schedule(function()
+          permission_window.remove_permission(current_permission.id)
+        end)
+        return
+      end
+      -- Transient failure: the reply never landed but on_select already
+      -- dequeued the permission, so re-queue it (clearing the resolved mark
+      -- first) — otherwise its server-side request stays pending forever.
       vim.schedule(function()
+        permission_window.unmark_resolved(current_permission.id)
+        permission_window.add_permission(current_permission)
         vim.notify('Failed to reply to permission: ' .. vim.inspect(err), vim.log.levels.ERROR)
       end)
     end)

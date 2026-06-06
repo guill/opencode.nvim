@@ -576,6 +576,7 @@ function M.on_permission_replied(properties)
     return
   end
 
+  permission_window.mark_resolved(permission_id)
   permission_window.remove_permission(permission_id)
   state.renderer.set_pending_permissions(vim.deepcopy(permission_window.get_all_permissions()))
 
