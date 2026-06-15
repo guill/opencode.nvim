@@ -1,13 +1,21 @@
 local event_scope = require('opencode.ui.event_scope')
 local state = require('opencode.state')
+local ctx = require('opencode.ui.renderer.ctx')
+local permission_window = require('opencode.ui.permission_window')
 
 describe('event_scope', function()
   before_each(function()
     state.session.set_active({ id = 'session_active' })
+    state.renderer.set_messages({})
+    ctx.render_state:reset()
+    permission_window.clear_all()
   end)
 
   after_each(function()
     state.session.set_active(nil)
+    state.renderer.set_messages({})
+    ctx.render_state:reset()
+    permission_window.clear_all()
   end)
 
   it('has a scope policy for every renderer event subscription', function()
@@ -62,6 +70,56 @@ describe('event_scope', function()
     assert.is_true(event_scope.should_handle('permission.asked', {
       id = 'permission_legacy',
     }))
+  end)
+
+  it('rejects but buffers a child-session permission.asked before the parent task part is indexed', function()
+    -- Guard: the child<->task-part link must be absent, reproducing the race.
+    assert.is_nil(ctx.render_state:get_task_part_by_child_session('session_child'))
+
+    assert.is_false(event_scope.should_handle('permission.asked', {
+      id = 'permission_child',
+      sessionID = 'session_child',
+    }))
+    assert.is_not_nil(permission_window._unscoped_buffer['permission_child'])
+  end)
+
+  it('buffers a child-session permission.updated before the parent task part is indexed', function()
+    assert.is_false(event_scope.should_handle('permission.updated', {
+      id = 'permission_child',
+      sessionID = 'session_child',
+    }))
+    assert.is_not_nil(permission_window._unscoped_buffer['permission_child'])
+  end)
+
+  it('accepts a child-session permission once its parent task part is indexed', function()
+    ctx.render_state:set_part({
+      id = 'task_part',
+      messageID = 'message_task',
+      tool = 'task',
+      state = {
+        metadata = {
+          sessionId = 'session_child',
+        },
+      },
+    }, 1, 1)
+
+    assert.is_true(event_scope.should_handle('permission.asked', {
+      id = 'permission_child',
+      sessionID = 'session_child',
+    }))
+    assert.is_nil(permission_window._unscoped_buffer['permission_child'])
+  end)
+
+  it('does not buffer permission events with no session id and no active session', function()
+    state.session.set_active(nil)
+    assert.is_false(event_scope.should_handle('permission.asked', {
+      id = 'permission_orphan',
+      sessionID = 'session_child',
+    }))
+    -- buffer_unscoped runs, but there is no active session to ever replay into;
+    -- retry_buffered re-checks scope each batch and never forwards it.
+    permission_window.retry_buffered()
+    assert.is_nil(permission_window._permission_queue[1])
   end)
 
   it('returns a stable wrapper for the same event and callback', function()

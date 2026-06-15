@@ -291,3 +291,284 @@ Making the server's `reply()` **idempotent** (return success instead of
 entirely, including the residual on-the-wire 404 above. It is **not** required:
 the hang is a client-side queue-desync problem and is fully fixed here in the
 plugin regardless.
+
+---
+
+# Sub-agent permission drop: the prompt that never appears (second bug)
+
+## Summary
+
+The fix above made an already-displayed sub-agent permission safe to answer.
+But a **different** sub-agent hang remained: a permission prompt that the user
+**never sees at all**. The tool fiber blocks forever because the
+`permission.asked` event is **filtered out before any UI code runs**, so no
+dialog is ever created and no reply is ever possible.
+
+This is not a queue-desync (the first bug); it is an **event-scope drop caused
+by an ordering race** between the sub-agent's permission event and the parent
+session's `task` tool part. The two bugs are independent and stack:
+
+- **Bug 1 (above):** prompt shown → answered → `PermissionNotFoundError` / hang.
+- **Bug 2 (here):** prompt **never shown** → no answer possible → hang.
+
+---
+
+## Background: the per-event session-scope filter
+
+Every server event the plugin renders passes through a scope gate before its
+handler runs. `lua/opencode/ui/renderer.lua` subscribes each handler through
+`event_scope.scoped_callback`, which wraps it so the handler only fires when
+`event_scope.should_handle(event_name, properties)` returns `true`
+(`lua/opencode/ui/event_scope.lua`). The permission policy is
+`session_scope.belongs_to_active_session`.
+
+`session_scope.belongs_to_session(request, session_id)`
+(`lua/opencode/ui/session_scope.lua`) returns `true` for a permission **only**
+when one of these holds:
+
+1. `request.sessionID == active_session.id` — false for a **child** session
+   while the user is viewing the **parent**.
+2. `render_state:get_task_part_by_child_session(request.sessionID) ~= nil` — the
+   **child ↔ task-part link** exists.
+3. the request's `tool.messageID` is found in `state.messages` — child-session
+   messages are **not** in `state.messages` (they live in
+   `render_state._child_session_parts`), so this is false.
+4. the request has **no** `sessionID` at all (legacy interactive ask).
+
+For a sub-agent permission, everything therefore hinges on condition **#2**: the
+child↔task-part link.
+
+### Where that link comes from (and why it is late)
+
+The link `_child_session_task_parts[childSessionID] = taskPartID` is established
+**only** by `RenderState:_index_task_part_child_session`
+(`lua/opencode/ui/render_state.lua`), which reads the child id from the
+**parent's `task` tool part**:
+
+```lua
+-- render_state.lua
+if not part or part.tool ~= 'task' then return nil end
+local metadata = part.state and part.state.metadata
+return metadata and metadata.sessionId or nil
+```
+
+That function runs only from `set_part` / `update_part_data`, i.e. **when the
+parent's `task` part is rendered with `state.metadata.sessionId` already
+populated.**
+
+So the link exists only *after* the parent task part carrying
+`metadata.sessionId` has been processed.
+
+---
+
+## The bug
+
+A sub-agent fires `permission.asked` **as soon as it calls a tool**. The
+server can deliver that event **before** the parent's `task` part update that
+carries `metadata.sessionId`. At filter time, none of conditions #1–#4 hold:
+
+- #1: parent is active, not the child.
+- #2: `get_task_part_by_child_session(childSessionID)` is still `nil` — the link
+  is not indexed yet.
+- #3/#4: child messages are not in `state.messages`, and the event *does* carry a
+  `sessionID`.
+
+→ `should_handle` returns `false` → the wrapped handler never runs →
+`on_permission_updated` → `add_permission` is **never called**. The event is
+**dropped and never retried**. The server-side deferred is never resolved (there
+is no server timeout), so the sub-agent tool fiber **hangs forever** — with no
+prompt ever visible to the user.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Server (opencode)
+    participant ES as event_scope.should_handle
+    participant SS as session_scope
+    participant RS as render_state
+    participant UI as permission UI
+
+    Note over S: Sub-agent (child sessionID) calls a tool
+    S-->>ES: permission.asked (sessionID = child)
+    ES->>SS: belongs_to_active_session(permission)
+    SS->>RS: get_task_part_by_child_session(child)
+    RS-->>SS: nil  (parent task part not indexed yet)
+    SS-->>ES: false
+    Note over ES,UI: handler skipped → add_permission never called
+    Note over UI: no dialog, no prompt
+    S-->>ES: message.part.updated (parent task part, metadata.sessionId)
+    ES->>RS: set_part → _index_task_part_child_session(child)
+    Note over RS: link now exists — but too late;<br/>the permission.asked was already dropped
+    Note over S,UI: child deferred still awaited (no timeout) ⇒ HANG
+```
+
+### Why the existing safety nets miss it
+
+- The `message.part.updated` policy (`active_part`) already has a fallback that
+  lets **unlinked child tool parts** through (`part.sessionID ~= '' and
+  (part.tool ~= nil or part.type == 'tool')`). Permission events were **never
+  given the analogous treatment**, so child tool *output* can render while the
+  child *permission* is silently dropped.
+- `restore_pending_permissions` (`permission_window.lua`) re-queries the server's
+  `/permission` list and re-injects pending permissions — but it runs **only on
+  session switch / reconnect**, and it filters again through
+  `belongs_to_session`. While the user stays on the parent session it never runs,
+  so a dropped permission is never recovered.
+
+### Why it left no log trail
+
+The debug log only recorded **outgoing** replies. A permission that was filtered
+out *inbound* produced **no log line at all**, which is exactly why the failure
+was invisible: nothing proved the event had even arrived.
+
+---
+
+## The fix
+
+The naive fix — loosen the permission policy to accept any non-empty
+`sessionID` while a session is active — **breaks cross-session isolation**: it
+cannot distinguish "my sub-agent child whose link is not indexed yet" from "a
+genuinely unrelated session," and a regression test (`ignores realtime
+permissions from another session`) proves that distinction matters.
+
+There is **no reliable synchronous discriminator**: the `permission.asked`
+payload carries `sessionID`, `tool.messageID`, `callID` — but **no `parentID`**,
+and the plugin keeps no synchronous child→parent session map other than the very
+link (`_child_session_task_parts`) that is missing during the race.
+
+So the fix keeps the **strict filter** and adds a **buffered deferred replay**:
+a rejected sub-agent permission is parked and re-evaluated after each event
+batch, by which point the parent task part has been indexed.
+
+Files changed:
+
+- `lua/opencode/ui/event_scope.lua`
+- `lua/opencode/ui/permission_window.lua`
+- `lua/opencode/ui/renderer.lua`
+- `lua/opencode/ui/renderer/events.lua`
+
+### 1. Keep strict scope; buffer on reject
+
+`should_handle` still uses `belongs_to_active_session` for `permission.asked` /
+`permission.updated`, so a foreign-session permission is still rejected. But when
+an **askable** permission is rejected, instead of dropping it, it is handed to
+`permission_window.buffer_unscoped(properties)`. The buffer
+(`M._unscoped_buffer`) is keyed by permission id and updated in place, so a later
+`permission.updated` refreshes the payload rather than duplicating it.
+
+### 2. Replay after each event batch
+
+The event_manager emits `custom.emit_events.finished` after every batch of
+events is processed — i.e. **after** any `message.part.updated` in that batch had
+its chance to index the parent task part. `renderer.on_emit_events_finished`
+now calls `permission_window.retry_buffered`, which re-checks each buffered
+permission against `belongs_to_active_session` and, for any that now pass,
+removes it from the buffer and forwards it through `events.on_permission_updated`
+(the normal display path). Replay calls the handler **directly** rather than
+re-emitting, so it cannot re-enter the buffer.
+
+The buffer persists **across** batches: if the parent task part arrives in a
+*later* batch than the permission, the next `custom.emit_events.finished` still
+recovers it. This is essential — a single post-batch retry would miss the
+cross-batch case.
+
+### 3. Drop on reply (both paths)
+
+When a permission is resolved, its buffer entry must not linger and later replay
+a permission the server already closed:
+
+- `events.on_permission_replied` calls `permission_window.drop_buffered(id)`.
+- A `permission.replied` that is **itself scope-filtered** (its child session is
+  not active) is cleaned up inside `should_handle`: it calls `mark_resolved(id)`
+  and `drop_buffered(id)` locally even though the event is rejected. Without
+  this, a buffered entry could survive its own resolution and be resurrected by a
+  later `retry_buffered`.
+
+### 4. Lifecycle / no leak
+
+`_unscoped_buffer` is cleared in `permission_window.clear_all`, which runs on
+renderer reset — and `renderer.on_session_changed` → `reset()` → `clear_all()`
+clears it on every session switch, so entries for an old session do not
+accumulate. Permission ids are unique per ask, so a cleared id is never needed
+again.
+
+### 5. Inbound observability
+
+`should_handle` now emits a `log.debug` line for every `permission.*` event,
+recording the event type, the deciding `id` / `sessionID` / active session, and
+whether it was handled. A future drop is now directly visible in the debug log —
+the diagnostic gap that hid this bug is closed.
+
+### Resulting flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Server (opencode)
+    participant ES as event_scope.should_handle
+    participant PW as permission_window
+    participant RS as render_state
+    participant UI as permission UI
+
+    S-->>ES: permission.asked (sessionID = child)
+    ES->>ES: belongs_to_active_session → false
+    ES->>PW: buffer_unscoped(permission)
+    Note over PW: parked in _unscoped_buffer[id]
+
+    S-->>ES: message.part.updated (parent task part)
+    ES->>RS: set_part → index child↔task-part link
+
+    S-->>ES: custom.emit_events.finished (batch done)
+    ES->>PW: retry_buffered()
+    PW->>PW: belongs_to_active_session(permission) → true now
+    PW->>UI: on_permission_updated(permission)
+    Note over UI: dialog shown — user can answer
+
+    alt reply happens (any path)
+        S-->>ES: permission.replied
+        ES->>PW: drop_buffered(id) (+ mark_resolved if filtered)
+        Note over PW: buffer entry removed; never resurrected
+    end
+    Note over S,UI: child deferred resolved exactly once ⇒ no hang
+```
+
+---
+
+## Why this is correct (and minimal)
+
+- **No hang.** A sub-agent permission that scope rejects is no longer lost: it is
+  buffered and replayed once the parent task part is indexed (same batch or a
+  later one), so the prompt appears and the user can answer. The server-side
+  deferred is resolved exactly once.
+
+- **Cross-session isolation preserved.** The filter stays strict
+  (`belongs_to_active_session`). A genuinely foreign-session permission is
+  rejected *and* buffered, but `retry_buffered` re-checks scope on every batch
+  and **never** forwards it, because it never starts belonging to the active
+  session. The `ignores realtime permissions from another session` test passes
+  unchanged.
+
+- **No stale replay.** Every resolution path drops the buffered id — including a
+  `permission.replied` that is itself scope-filtered — so a resolved permission
+  cannot be resurrected by a later replay.
+
+- **No leak.** `_unscoped_buffer` is cleared on renderer reset and on every
+  session switch; ids are unique per ask.
+
+- **Observable.** Inbound `permission.*` events are now logged at the scope gate,
+  so any future drop is diagnosable directly from the debug log.
+
+### Relationship to bug 1
+
+The two fixes are orthogonal and complementary. Bug 1 governs what happens
+**after** a prompt is shown and answered (resolved-id set, benign 404). Bug 2
+governs whether the prompt is **shown at all** (strict filter + buffered replay).
+A sub-agent now reliably (a) surfaces its permission prompt even under the
+ordering race, and (b) answers it without `PermissionNotFoundError` or hang.
+
+### Why not fix it server-side
+
+Adding `parentID` to the `permission.*` event payload would let the client
+decide membership synchronously and delete the buffer entirely. That is a clean
+**upstream** complement but is **not required**: the drop is a client-side
+ordering race and is fully fixed in the plugin regardless.

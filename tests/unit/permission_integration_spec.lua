@@ -619,3 +619,131 @@ describe('cross-session realtime permission and question events', function()
     assert.are.equal('question_current', question_window._current_question.id)
   end)
 end)
+
+describe('sub-agent permission replay (hang fix)', function()
+  local event_scope = require('opencode.ui.event_scope')
+  local renderer = require('opencode.ui.renderer')
+
+  local function index_task_part_for(child_session_id)
+    ctx.render_state:set_part({
+      id = 'task_part',
+      messageID = 'message_task',
+      tool = 'task',
+      state = { metadata = { sessionId = child_session_id } },
+    }, 1, 1)
+  end
+
+  before_each(function()
+    state.renderer.set_messages({})
+    state.renderer.set_pending_permissions({})
+    state.session.set_active({ id = 'session_parent' })
+
+    permission_window.clear_all()
+    permission_window._processing = false
+
+    ctx.render_state:reset()
+    ctx.prev_line_count = 0
+  end)
+
+  after_each(function()
+    permission_window.clear_all()
+    state.session.set_active(nil)
+  end)
+
+  it('replays a child permission that arrived before its parent task part was indexed', function()
+    -- Child permission arrives first: scope rejects it but it is buffered.
+    event_scope.scoped_callback('permission.asked', events.on_permission_updated)({
+      id = 'perm_child',
+      sessionID = 'session_child',
+      permission = 'bash',
+      patterns = { 'echo hi' },
+      metadata = {},
+    })
+    assert.are.equal(0, permission_window.get_permission_count())
+    assert.is_not_nil(permission_window._unscoped_buffer['perm_child'])
+
+    -- Parent task part is indexed in this batch, then the batch finishes.
+    index_task_part_for('session_child')
+    renderer.on_emit_events_finished()
+
+    -- The buffered permission is now replayed into the visible queue.
+    assert.are.equal(1, permission_window.get_permission_count())
+    assert.is_nil(permission_window._unscoped_buffer['perm_child'])
+  end)
+
+  it('replays across multiple batches when the task part is indexed later', function()
+    event_scope.scoped_callback('permission.asked', events.on_permission_updated)({
+      id = 'perm_child',
+      sessionID = 'session_child',
+      permission = 'bash',
+      patterns = { 'echo hi' },
+      metadata = {},
+    })
+
+    -- First batch finishes with no task part yet: still buffered, not shown.
+    renderer.on_emit_events_finished()
+    assert.are.equal(0, permission_window.get_permission_count())
+    assert.is_not_nil(permission_window._unscoped_buffer['perm_child'])
+
+    -- A later batch indexes the task part and finishes: now it is replayed.
+    index_task_part_for('session_child')
+    renderer.on_emit_events_finished()
+    assert.are.equal(1, permission_window.get_permission_count())
+  end)
+
+  it('never replays a genuinely foreign-session permission', function()
+    event_scope.scoped_callback('permission.asked', events.on_permission_updated)({
+      id = 'perm_foreign',
+      sessionID = 'session_other',
+      permission = 'bash',
+      patterns = { 'echo hi' },
+      metadata = {},
+    })
+
+    renderer.on_emit_events_finished()
+    renderer.on_emit_events_finished()
+
+    assert.are.equal(0, permission_window.get_permission_count())
+  end)
+
+  it('drops a buffered permission when it is replied before replay', function()
+    event_scope.scoped_callback('permission.asked', events.on_permission_updated)({
+      id = 'perm_child',
+      sessionID = 'session_child',
+      permission = 'bash',
+      patterns = { 'echo hi' },
+      metadata = {},
+    })
+    assert.is_not_nil(permission_window._unscoped_buffer['perm_child'])
+
+    events.on_permission_replied({ sessionID = 'session_child', permissionID = 'perm_child', response = 'once' })
+    assert.is_nil(permission_window._unscoped_buffer['perm_child'])
+
+    -- Even after the link appears, the replied permission is not resurrected.
+    index_task_part_for('session_child')
+    renderer.on_emit_events_finished()
+    assert.are.equal(0, permission_window.get_permission_count())
+  end)
+
+  it('does not replay a buffered permission whose reply was scope-filtered', function()
+    event_scope.scoped_callback('permission.asked', events.on_permission_updated)({
+      id = 'perm_child',
+      sessionID = 'session_child',
+      permission = 'bash',
+      patterns = { 'echo hi' },
+      metadata = {},
+    })
+    assert.is_not_nil(permission_window._unscoped_buffer['perm_child'])
+
+    -- The child's permission.replied is itself scope-filtered (child session is
+    -- not active), but should_handle still cleans up the buffered id locally.
+    local replied = event_scope.scoped_callback('permission.replied', events.on_permission_replied)
+    replied({ sessionID = 'session_child', permissionID = 'perm_child', response = 'once' })
+    assert.is_nil(permission_window._unscoped_buffer['perm_child'])
+
+    -- Link appears later: the resolved permission must not be resurrected.
+    index_task_part_for('session_child')
+    renderer.on_emit_events_finished()
+    assert.are.equal(0, permission_window.get_permission_count())
+  end)
+end)

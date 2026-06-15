@@ -1,6 +1,7 @@
 local state = require('opencode.state')
 local Dialog = require('opencode.ui.dialog')
 local session_scope = require('opencode.ui.session_scope')
+local log = require('opencode.log')
 
 local M = {}
 
@@ -11,6 +12,10 @@ M._processing = false
 -- Ids already replied-to or resolved server-side via same-session cascade.
 -- Prevents re-replying to a deleted permission (PermissionNotFoundError).
 M._resolved_ids = {}
+-- Permissions whose scope check failed when they arrived (e.g. a sub-agent's
+-- permission.asked seen before its parent task part is indexed). Keyed by id,
+-- holding the latest payload, replayed by retry_buffered once scope accepts.
+M._unscoped_buffer = {}
 
 ---Mark a permission id as resolved so no further reply is sent for it.
 ---@param permission_id string|nil
@@ -106,12 +111,21 @@ end
 ---@param permission OpencodePermission
 function M.add_permission(permission)
   if not permission or not permission.id then
+    log.debug('permission_window.add_permission: skipped (no id)')
     return
   end
 
   if M.is_resolved(permission.id) then
+    log.debug('permission_window.add_permission: skipped (already resolved) id=%s', permission.id)
     return
   end
+
+  log.debug(
+    'permission_window.add_permission: queueing id=%s sessionID=%s (queue size before %d)',
+    permission.id,
+    permission.sessionID or 'nil',
+    #M._permission_queue
+  )
 
   if permission.tool then
     permission._message_id = permission.tool.messageID
@@ -293,8 +307,15 @@ function M._setup_dialog()
   M._clear_dialog()
 
   if not state.windows or not state.windows.output_buf then
+    log.debug(
+      'permission_window._setup_dialog: NO output_buf -- dialog NOT created (queue=%d). '
+        .. 'Permission passed scope but cannot be shown until the Opencode output window is open.',
+      #M._permission_queue
+    )
     return
   end
+
+  log.debug('permission_window._setup_dialog: creating dialog (queue=%d, output_buf present)', #M._permission_queue)
 
   local buf = state.windows.output_buf
 
@@ -422,6 +443,79 @@ function M.clear_all()
   M._clear_dialog()
   M._permission_queue = {}
   M._resolved_ids = {}
+  M._unscoped_buffer = {}
+end
+
+---Buffer a permission whose scope check failed on arrival, so it can be
+---replayed once its parent task part is indexed. Updates in place by id so a
+---later permission.updated refreshes the payload instead of duplicating it.
+---@param permission OpencodePermission|nil
+function M.buffer_unscoped(permission)
+  if not permission or not permission.id then
+    log.debug('permission_window.buffer_unscoped: skipped (no id) permission=%s', vim.inspect(permission))
+    return
+  end
+  if M.is_resolved(permission.id) then
+    log.debug('permission_window.buffer_unscoped: skipped (already resolved) id=%s', permission.id)
+    return
+  end
+  log.debug(
+    'permission_window.buffer_unscoped: buffered id=%s sessionID=%s (buffer size now %d)',
+    permission.id,
+    permission.sessionID or 'nil',
+    vim.tbl_count(M._unscoped_buffer) + (M._unscoped_buffer[permission.id] and 0 or 1)
+  )
+  M._unscoped_buffer[permission.id] = permission
+end
+
+---Re-evaluate buffered permissions against the active session scope and replay
+---any that now pass. Called after each SSE batch (custom.emit_events.finished),
+---by which point the parent task part should be indexed.
+function M.retry_buffered()
+  if next(M._unscoped_buffer) == nil then
+    return
+  end
+
+  local active_id = state.active_session and state.active_session.id or 'nil'
+  log.debug(
+    'permission_window.retry_buffered: evaluating %d buffered permission(s), active=%s',
+    vim.tbl_count(M._unscoped_buffer),
+    active_id
+  )
+
+  local events = require('opencode.ui.renderer.events')
+  for id, permission in pairs(M._unscoped_buffer) do
+    if M.is_resolved(id) then
+      log.debug('permission_window.retry_buffered: dropping id=%s (resolved)', id)
+      M._unscoped_buffer[id] = nil
+    elseif session_scope.belongs_to_active_session(permission) then
+      log.debug(
+        'permission_window.retry_buffered: REPLAYING id=%s sessionID=%s (scope now passes)',
+        id,
+        permission.sessionID or 'nil'
+      )
+      M._unscoped_buffer[id] = nil
+      events.on_permission_updated(permission)
+    else
+      log.debug(
+        'permission_window.retry_buffered: still buffered id=%s sessionID=%s (scope still fails, active=%s)',
+        id,
+        permission.sessionID or 'nil',
+        active_id
+      )
+    end
+  end
+end
+
+---Drop a permission from the replay buffer once it is resolved/replied.
+---@param permission_id string|nil
+function M.drop_buffered(permission_id)
+  if permission_id then
+    if M._unscoped_buffer[permission_id] then
+      log.debug('permission_window.drop_buffered: removed id=%s from replay buffer', permission_id)
+    end
+    M._unscoped_buffer[permission_id] = nil
+  end
 end
 
 ---Get all permissions

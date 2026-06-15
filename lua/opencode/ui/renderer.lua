@@ -578,6 +578,9 @@ M.is_message_visible = is_message_visible
 
 ---Scroll to bottom after all queued events have been processed
 function M.on_emit_events_finished()
+  -- The parent task part that links a sub-agent's child session is now indexed,
+  -- so replay any permission events that scope rejected on arrival.
+  permission_window.retry_buffered()
   M.scroll_to_bottom()
 end
 

@@ -19,6 +19,8 @@
 ---@field _ranges_valid boolean Whether range arrays are sorted and up-to-date
 ---@field _max_line_end integer
 ---@field _max_line_end_valid boolean
+local log = require('opencode.log')
+
 local RenderState = {}
 RenderState.__index = RenderState
 
@@ -103,8 +105,18 @@ function RenderState:_index_task_part_child_session(part_id, part)
   self:_clear_task_part_child_session(part_id)
   local child_session_id = get_child_session_id_for_task_part(part)
   if not child_session_id then
+    -- Only trace task parts: a task part without metadata.sessionId means the
+    -- child<->task-part link cannot form yet, which is the buffered-permission
+    -- replay's precondition.
+    if part and part.tool == 'task' then
+      log.debug(
+        'render_state: task part %s has no metadata.sessionId yet (link not formed)',
+        part_id
+      )
+    end
     return
   end
+  log.debug('render_state: linked child session %s -> task part %s', child_session_id, part_id)
   self._child_session_task_parts[child_session_id] = part_id
   self._task_part_child_sessions[part_id] = child_session_id
 end

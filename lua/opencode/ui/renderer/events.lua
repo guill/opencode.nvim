@@ -3,6 +3,7 @@ local config = require('opencode.config')
 local ctx = require('opencode.ui.renderer.ctx')
 local permission_window = require('opencode.ui.permission_window')
 local flush = require('opencode.ui.renderer.flush')
+local log = require('opencode.log')
 
 ---@param message OpencodeMessage|nil
 ---@return string|nil
@@ -299,7 +300,13 @@ function M.on_part_updated(properties, revert_index)
     if part.tool or part.type == 'tool' then
       ctx.render_state:upsert_child_session_part(part.sessionID, part)
       local task_part_id = ctx.render_state:get_task_part_by_child_session(part.sessionID)
-      if task_part_id then
+      if not task_part_id then
+        log.debug(
+          'events.on_part_updated: child-session part (session=%s tool=%s) has NO indexed task part yet',
+          part.sessionID,
+          tostring(part.tool or part.type)
+        )
+      else
         flush.mark_part_dirty(task_part_id)
       end
     end
@@ -537,8 +544,16 @@ end
 ---@param permission OpencodePermission
 function M.on_permission_updated(permission)
   if not permission or not permission.id then
+    log.debug('events.on_permission_updated: skipped (no id)')
     return
   end
+
+  log.debug(
+    'events.on_permission_updated: handling id=%s sessionID=%s active=%s',
+    permission.id,
+    permission.sessionID or 'nil',
+    (state.active_session and state.active_session.id) or 'nil'
+  )
 
   if not state.pending_permissions then
     state.renderer.set_pending_permissions({})
@@ -577,6 +592,7 @@ function M.on_permission_replied(properties)
   end
 
   permission_window.mark_resolved(permission_id)
+  permission_window.drop_buffered(permission_id)
   permission_window.remove_permission(permission_id)
   state.renderer.set_pending_permissions(vim.deepcopy(permission_window.get_all_permissions()))
 

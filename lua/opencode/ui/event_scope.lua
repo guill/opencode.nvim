@@ -1,5 +1,6 @@
 local state = require('opencode.state')
 local session_scope = require('opencode.ui.session_scope')
+local log = require('opencode.log')
 
 local M = {}
 
@@ -101,16 +102,77 @@ function M.has_policy(event_name)
   return policies[event_name] ~= nil
 end
 
+---Whether an event name is a permission event we want inbound trace logging for.
+---@param event_name string
+---@return boolean
+local function is_permission_event(event_name)
+  return event_name == 'permission.asked'
+    or event_name == 'permission.updated'
+    or event_name == 'permission.replied'
+end
+
+---Whether an event name carries an askable permission payload (id + sessionID).
+---@param event_name string
+---@return boolean
+local function is_askable_permission_event(event_name)
+  return event_name == 'permission.asked' or event_name == 'permission.updated'
+end
+
 ---@param event_name string
 ---@param properties table|nil
 ---@return boolean
 function M.should_handle(event_name, properties)
   local policy = policies[event_name]
   if not policy then
+    if is_permission_event(event_name) then
+      log.debug(
+        'event_scope: %s has no policy, dropped (id=%s sessionID=%s)',
+        event_name,
+        properties and properties.id or 'nil',
+        properties and properties.sessionID or 'nil'
+      )
+    end
     return false
   end
 
-  return policy(properties)
+  local handled = policy(properties)
+
+  -- Inbound trace for permission events: a sub-agent permission that is
+  -- filtered out here never reaches the UI and hangs the tool fiber, so make
+  -- the drop (and the deciding session ids) observable in the debug log.
+  if is_permission_event(event_name) then
+    log.debug(
+      'event_scope: %s handled=%s (id=%s sessionID=%s active=%s)',
+      event_name,
+      tostring(handled),
+      properties and properties.id or 'nil',
+      properties and properties.sessionID or 'nil',
+      (state.active_session and state.active_session.id) or 'nil'
+    )
+  end
+
+  if not handled then
+    if is_askable_permission_event(event_name) then
+      -- Race: a sub-agent's permission.asked can arrive before its parent task
+      -- part (carrying state.metadata.sessionId) is indexed, so scope rejects a
+      -- permission that really belongs to a child of the active session. Buffer
+      -- such rejects and replay them once the link appears -- see
+      -- permission_window.retry_buffered, driven by custom.emit_events.finished.
+      require('opencode.ui.permission_window').buffer_unscoped(properties)
+    elseif event_name == 'permission.replied' then
+      -- A child permission.replied can itself be scope-filtered (its session is
+      -- not active). Without local cleanup the matching buffered entry would
+      -- survive and later replay a permission the server already resolved.
+      local reply_id = properties and (properties.permissionID or properties.requestID)
+      if reply_id then
+        local permission_window = require('opencode.ui.permission_window')
+        permission_window.mark_resolved(reply_id)
+        permission_window.drop_buffered(reply_id)
+      end
+    end
+  end
+
+  return handled
 end
 
 local wrappers = {}
