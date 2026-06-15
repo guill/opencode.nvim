@@ -1,6 +1,7 @@
 local state = require('opencode.state')
 local Dialog = require('opencode.ui.dialog')
 local session_scope = require('opencode.ui.session_scope')
+local session_lineage = require('opencode.ui.session_lineage')
 local log = require('opencode.log')
 
 local M = {}
@@ -16,6 +17,9 @@ M._resolved_ids = {}
 -- permission.asked seen before its parent task part is indexed). Keyed by id,
 -- holding the latest payload, replayed by retry_buffered once scope accepts.
 M._unscoped_buffer = {}
+-- Child session ids with an in-flight async ancestry resolution, so retry_buffered
+-- does not launch duplicate parent-walks for the same session every batch.
+M._lineage_pending = {}
 
 ---Mark a permission id as resolved so no further reply is sent for it.
 ---@param permission_id string|nil
@@ -408,18 +412,26 @@ function M.restore_pending_permissions(session_id)
       local events = require('opencode.ui.renderer.events')
 
       for _, permission in ipairs(permissions) do
-        if permission and permission.id then
-          if session_scope.belongs_to_session(permission, session_id) and not is_resolved_permission(permission) then
-            -- Check if already queued (avoid duplicate)
-            local already_queued = false
-            for _, existing in ipairs(M._permission_queue) do
-              if existing.id == permission.id then
-                already_queued = true
-                break
-              end
+        if permission and permission.id and not is_resolved_permission(permission) then
+          -- Check if already queued (avoid duplicate)
+          local already_queued = false
+          for _, existing in ipairs(M._permission_queue) do
+            if existing.id == permission.id then
+              already_queued = true
+              break
             end
-            if not already_queued then
+          end
+
+          if not already_queued then
+            if session_scope.belongs_to_session(permission, session_id) then
               events.on_permission_updated(permission)
+            else
+              -- The sync scope (render-state task-part link) is unreliable for a
+              -- still-running sub-agent, so a legitimate child permission can be
+              -- missed here. Buffer it and resolve membership authoritatively via
+              -- session.parentID, same as the live-event path.
+              M.buffer_unscoped(permission)
+              M._resolve_via_lineage(permission)
             end
           end
         end
@@ -444,6 +456,8 @@ function M.clear_all()
   M._permission_queue = {}
   M._resolved_ids = {}
   M._unscoped_buffer = {}
+  M._lineage_pending = {}
+  session_lineage.clear()
 end
 
 ---Buffer a permission whose scope check failed on arrival, so it can be
@@ -497,14 +511,90 @@ function M.retry_buffered()
       M._unscoped_buffer[id] = nil
       events.on_permission_updated(permission)
     else
-      log.debug(
-        'permission_window.retry_buffered: still buffered id=%s sessionID=%s (scope still fails, active=%s)',
-        id,
-        permission.sessionID or 'nil',
-        active_id
-      )
+      -- Sync scope still fails (the parent task part's metadata.sessionId is
+      -- unreliable while the task is running). Fall back to the authoritative
+      -- server relationship: walk session.parentID to decide whether this
+      -- permission's session is a descendant of the active session.
+      M._resolve_via_lineage(permission)
     end
   end
+end
+
+---Authoritative async ancestry fallback for a buffered permission whose sync
+---scope check fails. Resolves via the server's session.parentID chain and, if
+---the permission's session is a descendant of the active session, replays it.
+---@param permission OpencodePermission
+function M._resolve_via_lineage(permission)
+  local child_session_id = permission and permission.sessionID
+  if not child_session_id or child_session_id == '' then
+    return
+  end
+  if M._lineage_pending[child_session_id] then
+    return
+  end
+
+  local active_session = state.active_session
+  local active_id = active_session and active_session.id
+  if not active_id then
+    return
+  end
+
+  M._lineage_pending[child_session_id] = true
+  log.debug(
+    'permission_window: resolving lineage for child=%s against active=%s',
+    child_session_id,
+    active_id
+  )
+
+  session_lineage.resolve_descendant(active_id, child_session_id, function(status)
+    M._lineage_pending[child_session_id] = nil
+
+    if status == session_lineage.NOT_DESCENDANT then
+      -- Authoritatively unrelated to the active session: drop the buffered
+      -- entries so they stop re-triggering lineage checks every batch. (They
+      -- remain visible to that child's own session view via its own scope.)
+      log.debug('permission_window: lineage says child=%s is NOT a descendant; dropping buffered', child_session_id)
+      for id, buffered in pairs(M._unscoped_buffer) do
+        if buffered.sessionID == child_session_id then
+          M._unscoped_buffer[id] = nil
+        end
+      end
+      return
+    end
+
+    if status ~= session_lineage.DESCENDANT then
+      -- Unknown (transport error / no client): keep buffered and retry later.
+      log.debug('permission_window: lineage UNKNOWN for child=%s; keeping buffered', child_session_id)
+      return
+    end
+
+    -- Re-check the CURRENT active session: the user may have switched sessions
+    -- while the async walk was in flight, so a stale result must not surface a
+    -- permission in the wrong view.
+    local current_active = state.active_session and state.active_session.id
+    if current_active ~= active_id then
+      log.debug(
+        'permission_window: lineage resolved child=%s but active changed (%s -> %s); no replay',
+        child_session_id,
+        active_id,
+        current_active or 'nil'
+      )
+      return
+    end
+
+    local events = require('opencode.ui.renderer.events')
+    for id, buffered in pairs(M._unscoped_buffer) do
+      if buffered.sessionID == child_session_id and not M.is_resolved(id) then
+        log.debug(
+          'permission_window: REPLAYING id=%s via lineage (child=%s is descendant of active)',
+          id,
+          child_session_id
+        )
+        M._unscoped_buffer[id] = nil
+        events.on_permission_updated(buffered)
+      end
+    end
+  end)
 end
 
 ---Drop a permission from the replay buffer once it is resolved/replied.

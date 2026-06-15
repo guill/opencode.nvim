@@ -54,12 +54,33 @@ local function try_custom_server(base_url, timeout)
   return promise
 end
 
---- @param response {status: integer, body: string}
+--- @param response {status: integer, status_seen: boolean?, body: string}
 --- @param cb fun(err: any, result: any)
-local function handle_api_response(response, cb)
+--- @param url string? for diagnostics
+local function handle_api_response(response, cb, url)
   local success, json_body = pcall(vim.json.decode, response.body)
 
-  if response.status >= 200 and response.status < 300 then
+  local is_2xx = response.status >= 200 and response.status < 300
+  -- DIAGNOSTIC: classification keys solely on response.status, which curl.lua
+  -- defaults to 200 when no HTTP status line is parsed. Log the inputs so a
+  -- silently-swallowed server error (200-classified failure) is provable.
+  -- Also flag the case where the body decoded to an error-shaped object despite
+  -- a 2xx status (server returning an error inside a success envelope).
+  local body_is_error_shaped = success
+    and type(json_body) == 'table'
+    and (json_body._tag ~= nil or json_body.error ~= nil)
+  log.debug(
+    'server_job.handle_api_response: url=%s status=%d status_seen=%s classified=%s json_ok=%s body_error_shaped=%s body=%s',
+    url or '?',
+    response.status,
+    tostring(response.status_seen),
+    is_2xx and 'success' or 'error',
+    tostring(success),
+    tostring(body_is_error_shaped),
+    (response.body or ''):sub(1, 500)
+  )
+
+  if is_2xx then
     cb(nil, success and json_body or response.body)
   else
     cb(success and json_body or response.body, nil)
@@ -113,7 +134,7 @@ function M.call_api(url, method, body)
             log.notify('Error while handling API response: ' .. vim.inspect(pcall_err), vim.log.levels.ERROR)
           end
         end
-      end)
+      end, url)
     end,
     on_error = function(err)
       remove_from_requests()

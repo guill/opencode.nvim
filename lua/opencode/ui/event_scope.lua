@@ -165,6 +165,16 @@ function M.should_handle(event_name, properties)
       -- survive and later replay a permission the server already resolved.
       local reply_id = properties and (properties.permissionID or properties.requestID)
       if reply_id then
+        -- DIAGNOSTIC: a SCOPE-FILTERED replied event does cleanup here but does
+        -- NOT run on_permission_replied -> remove_permission is skipped, so a
+        -- still-queued prompt for this child can linger. Make this path visible.
+        log.debug(
+          'event_scope: permission.replied FILTERED for id=%s sessionID=%s active=%s '
+            .. '(local cleanup only; on_permission_replied NOT run)',
+          reply_id,
+          properties.sessionID or 'nil',
+          (state.active_session and state.active_session.id) or 'nil'
+        )
         local permission_window = require('opencode.ui.permission_window')
         permission_window.mark_resolved(reply_id)
         permission_window.drop_buffered(reply_id)

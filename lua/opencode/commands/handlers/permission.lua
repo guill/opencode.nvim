@@ -1,5 +1,6 @@
 ---@type OpencodeState
 local state = require('opencode.state')
+local log = require('opencode.log')
 
 local M = {
   actions = {},
@@ -28,17 +29,39 @@ function M.actions.respond_to_permission(answer, permission)
   end
 
   if permission_window.is_resolved(current_permission.id) then
+    log.debug('permission.respond_to_permission: id=%s already resolved, skipping reply', current_permission.id)
     return
   end
   permission_window.mark_resolved(current_permission.id)
 
+  -- DIAGNOSTIC: correlate "reply sent" with the server's permission.replied
+  -- event and the HTTP outcome. A reply whose deferred is never resolved (no
+  -- replied event, no error surfaced) hangs the sub-agent.
+  log.debug(
+    'permission.respond_to_permission: SENDING reply id=%s sessionID=%s response=%s',
+    current_permission.id,
+    current_permission.sessionID or 'nil',
+    answer
+  )
+
   state.api_client
     :respond_to_permission(current_permission.sessionID, current_permission.id, { response = answer })
+    :and_then(function(result)
+      log.debug(
+        'permission.respond_to_permission: reply POST RESOLVED id=%s result=%s',
+        current_permission.id,
+        vim.inspect(result)
+      )
+    end)
     :catch(function(err)
       -- A same-session cascade (always/reject) can resolve sibling permissions
       -- server-side, so a later reply finds the id already gone. That is an
       -- expected race, not a user-facing error: drop it from the queue quietly.
       if type(err) == 'table' and err._tag == 'PermissionNotFoundError' then
+        log.debug(
+          'permission.respond_to_permission: reply POST got PermissionNotFoundError id=%s (treated benign)',
+          current_permission.id
+        )
         vim.schedule(function()
           permission_window.remove_permission(current_permission.id)
         end)
@@ -47,6 +70,11 @@ function M.actions.respond_to_permission(answer, permission)
       -- Transient failure: the reply never landed but on_select already
       -- dequeued the permission, so re-queue it (clearing the resolved mark
       -- first) — otherwise its server-side request stays pending forever.
+      log.debug(
+        'permission.respond_to_permission: reply POST REJECTED id=%s err=%s (re-queueing)',
+        current_permission.id,
+        vim.inspect(err)
+      )
       vim.schedule(function()
         permission_window.unmark_resolved(current_permission.id)
         permission_window.add_permission(current_permission)

@@ -591,6 +591,17 @@ function M.on_permission_replied(properties)
     return
   end
 
+  -- DIAGNOSTIC: this handler firing is the authoritative confirmation that a
+  -- reply landed server-side. If a reply was SENT but this never logs for that
+  -- id, the permission.replied event was filtered (e.g. child-session scope) or
+  -- never arrived -- which is the hang signature.
+  log.debug(
+    'events.on_permission_replied: id=%s sessionID=%s response=%s',
+    permission_id,
+    properties.sessionID or 'nil',
+    properties.response or 'nil'
+  )
+
   permission_window.mark_resolved(permission_id)
   permission_window.drop_buffered(permission_id)
   permission_window.remove_permission(permission_id)

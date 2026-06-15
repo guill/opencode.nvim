@@ -1,5 +1,7 @@
 local M = {}
 
+local log = require('opencode.log')
+
 --- Build curl command arguments from options
 --- @param opts table Options for the curl request
 --- @return table args Array of curl command arguments
@@ -44,6 +46,8 @@ end
 local function parse_response(output)
   local lines = vim.split(output, '\n')
   local status = 200
+  local status_seen = false
+  local status_line_count = 0
   local headers = {}
   local body_start = 1
 
@@ -51,6 +55,8 @@ local function parse_response(output)
   for i, line in ipairs(lines) do
     if line:match('^HTTP/') then
       status = math.floor(tonumber(line:match('HTTP/[%d%.]+%s+(%d+)')) or 200)
+      status_seen = true
+      status_line_count = status_line_count + 1
     elseif line:match('^[%w%-]+:') then
       local key, value = line:match('^([%w%-]+):%s*(.*)$')
       if key and value then
@@ -68,8 +74,22 @@ local function parse_response(output)
   end
   local body = table.concat(body_lines, '\n')
 
+  -- DIAGNOSTIC: a permission reply that the plugin treats as success while the
+  -- server actually returned an error has been observed to hang sub-agents.
+  -- status defaults to 200, so a missing/mis-parsed status line silently looks
+  -- like success. Surface the raw parse outcome to prove or rule that out.
+  log.debug(
+    'curl.parse_response: status=%d status_seen=%s status_lines=%d body_len=%d raw_len=%d',
+    status,
+    tostring(status_seen),
+    status_line_count,
+    #body,
+    #output
+  )
+
   return {
     status = status,
+    status_seen = status_seen,
     headers = headers,
     body = body,
   }
