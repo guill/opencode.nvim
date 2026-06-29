@@ -110,6 +110,38 @@ describe('event_scope', function()
     assert.is_nil(permission_window._unscoped_buffer['permission_child'])
   end)
 
+  it('removes a queued child-session permission when its reply arrives without a sync task-part link', function()
+    -- Regression: with the parent task-part link absent (the real subagent
+    -- condition), permission.asked still queues the prompt via its async-lineage
+    -- fallback, but permission.replied previously did cleanup-only and never ran
+    -- on_permission_replied -> remove_permission, so the prompt lingered and the
+    -- queue grew on every auto-approved subagent reply.
+    assert.is_nil(ctx.render_state:get_task_part_by_child_session('session_child'))
+
+    permission_window.add_permission({
+      id = 'permission_child',
+      sessionID = 'session_child',
+    })
+    assert.equals(1, permission_window.get_permission_count())
+
+    event_scope.should_handle('permission.replied', {
+      sessionID = 'session_child',
+      permissionID = 'permission_child',
+      response = 'once',
+    })
+
+    assert.equals(0, permission_window.get_permission_count())
+  end)
+
+  it('rejects a permission.replied from a wholly unrelated session', function()
+    -- Guard against over-broadening: a non-descendant session's reply stays filtered.
+    assert.is_false(event_scope.should_handle('permission.replied', {
+      sessionID = 'session_unrelated',
+      permissionID = 'permission_unrelated',
+      response = 'once',
+    }))
+  end)
+
   it('does not buffer permission events with no session id and no active session', function()
     state.session.set_active(nil)
     assert.is_false(event_scope.should_handle('permission.asked', {

@@ -164,20 +164,36 @@ function M.should_handle(event_name, properties)
       -- not active). Without local cleanup the matching buffered entry would
       -- survive and later replay a permission the server already resolved.
       local reply_id = properties and (properties.permissionID or properties.requestID)
-      if reply_id then
-        -- DIAGNOSTIC: a SCOPE-FILTERED replied event does cleanup here but does
-        -- NOT run on_permission_replied -> remove_permission is skipped, so a
-        -- still-queued prompt for this child can linger. Make this path visible.
-        log.debug(
-          'event_scope: permission.replied FILTERED for id=%s sessionID=%s active=%s '
-            .. '(local cleanup only; on_permission_replied NOT run)',
-          reply_id,
-          properties.sessionID or 'nil',
-          (state.active_session and state.active_session.id) or 'nil'
-        )
+      if properties and reply_id then
         local permission_window = require('opencode.ui.permission_window')
-        permission_window.mark_resolved(reply_id)
-        permission_window.drop_buffered(reply_id)
+
+        -- If the prompt is already queued (shown via the permission.asked
+        -- async-lineage fallback when the sync task-part link was absent), the
+        -- scope check on its reply fails for the same reason -- but the queued id
+        -- is authoritative and the prompt is on screen, so run the full removal
+        -- instead of cleanup-only. Otherwise on_permission_replied never runs and
+        -- the prompt lingers, with the queue growing on every subagent reply.
+        local is_queued = false
+        for _, queued in ipairs(permission_window.get_all_permissions()) do
+          if queued.id == reply_id then
+            is_queued = true
+            break
+          end
+        end
+
+        if is_queued then
+          require('opencode.ui.renderer.events').on_permission_replied(properties)
+        else
+          log.debug(
+            'event_scope: permission.replied FILTERED for id=%s sessionID=%s active=%s '
+              .. '(not queued; local cleanup only)',
+            reply_id,
+            properties.sessionID or 'nil',
+            (state.active_session and state.active_session.id) or 'nil'
+          )
+          permission_window.mark_resolved(reply_id)
+          permission_window.drop_buffered(reply_id)
+        end
       end
     end
   end
